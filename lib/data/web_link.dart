@@ -1,17 +1,17 @@
-import 'dart:io';
+import 'package:url_launcher/url_launcher.dart';
 
-/// Open a web URL with the desktop's default browser. Pass it as a process
-/// argument, never as shell command text (URLs may contain shell metacharacters).
+/// Opens a web URL in the desktop's default browser.
+///
+/// On Windows this goes through `ShellExecute` (url_launcher), never
+/// `explorer.exe <url>`: Explorer opens the Documents folder instead of the
+/// browser for URLs whose query string contains `=` or `&`, such as OAuth
+/// callbacks like `http://127.0.0.1:53682/auth?state=…`. The URL is passed as
+/// data, never as shell command text.
 Future<void> openWebLink(Uri uri) async {
   if ((uri.scheme != 'http' && uri.scheme != 'https') || uri.host.isEmpty) {
     throw ArgumentError.value(uri, 'uri', 'Expected an HTTP(S) URL');
   }
-  final executable = Platform.isWindows
-      ? 'explorer.exe'
-      : Platform.isMacOS
-      ? '/usr/bin/open'
-      : 'xdg-open';
-  await Process.start(executable, [
-    uri.toString(),
-  ], mode: ProcessStartMode.detached);
+  if (!await launchUrl(uri, mode: LaunchMode.externalApplication)) {
+    throw StateError('No application can open $uri');
+  }
 }
