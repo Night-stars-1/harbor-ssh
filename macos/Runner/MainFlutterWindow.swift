@@ -15,6 +15,11 @@ class MainFlutterWindow: NSWindow {
   private var windowEffectChannel: FlutterMethodChannel?
   private var systemFontsChannel: FlutterMethodChannel?
   private var appUpdateChannel: FlutterMethodChannel?
+  private var keepAliveChannel: FlutterMethodChannel?
+  /// Held while SSH sessions are open so App Nap does not defer keepalive and
+  /// sync timers of a hidden or occluded window. Idle system sleep stays
+  /// allowed: this never keeps the Mac awake.
+  private var connectionActivity: NSObjectProtocol?
   private weak var flutterViewController: FlutterViewController?
   private let backdrop = WindowBackdropView()
   private var scopedDirectories: [String: (url: URL, started: Bool)] = [:]
@@ -92,12 +97,37 @@ class MainFlutterWindow: NSWindow {
       self?.handleAppUpdateCall(call, result: result)
     }
     appUpdateChannel = updateChannel
+    let keepAlive = FlutterMethodChannel(
+      name: "dev.harborssh/keep_alive",
+      binaryMessenger: flutterViewController.engine.binaryMessenger)
+    keepAlive.setMethodCallHandler { [weak self] call, result in
+      guard call.method == "update", let count = call.arguments as? Int else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      self?.updateConnectionActivity(count: count)
+      result(count > 0)
+    }
+    keepAliveChannel = keepAlive
     ejectUpdateImage()
     super.awakeFromNib()
   }
 
   deinit {
     stopAllScopedAccess()
+    updateConnectionActivity(count: 0)
+  }
+
+  private func updateConnectionActivity(count: Int) {
+    if count > 0 {
+      guard connectionActivity == nil else { return }
+      connectionActivity = ProcessInfo.processInfo.beginActivity(
+        options: .userInitiatedAllowingIdleSystemSleep,
+        reason: "Keeping SSH sessions and sync responsive")
+    } else if let activity = connectionActivity {
+      ProcessInfo.processInfo.endActivity(activity)
+      connectionActivity = nil
+    }
   }
 
   private func handleWindowEffectCall(_ call: FlutterMethodCall, result: @escaping FlutterResult) {

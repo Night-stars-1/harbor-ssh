@@ -1,6 +1,8 @@
 package dev.harborssh.harbor_ssh
 
+import android.Manifest
 import android.app.Activity
+import android.content.pm.PackageManager
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -27,6 +29,7 @@ class MainActivity : FlutterActivity() {
     private val createDocumentRequest = 4831
     private val installPermissionRequest = 4832
     private var pendingInstall: Pair<MethodChannel.Result, File>? = null
+    private val notificationPermissionRequest = 4833
 
     override fun onPostResume() {
         super.onPostResume()
@@ -124,6 +127,33 @@ class MainActivity : FlutterActivity() {
                 if (call.method == "open") openExternal(File(call.arguments as String), result)
                 else result.notImplemented()
             }
+        val keepAlive = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "dev.harborssh/keep_alive")
+        keepAlive.setMethodCallHandler { call, result ->
+            if (call.method != "update") {
+                result.notImplemented()
+                return@setMethodCallHandler
+            }
+            val count = call.arguments as Int
+            try {
+                if (count > 0) requestNotificationPermission()
+                ConnectionKeepAliveService.update(this, count)
+                result.success(count > 0)
+            } catch (error: Exception) {
+                // Android 12+ refuses to start a foreground service while the
+                // app is in the background; Dart keeps the pause policy then.
+                result.error("keep_alive_failed", error.message, null)
+            }
+        }
+        ConnectionKeepAliveService.onDisconnectAll = {
+            runOnUiThread { keepAlive.invokeMethod("disconnectAll", null) }
+        }
+    }
+
+    /** The keep-alive works without it, but its notification stays hidden. */
+    private fun requestNotificationPermission() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return
+        requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), notificationPermissionRequest)
     }
 
     /** Hands a copy under cache/harbor-external to another app, read-only. */
@@ -208,6 +238,11 @@ class MainActivity : FlutterActivity() {
         pendingInstall = null
         transfers.execute { try { cleanupDownload() } catch (_: Exception) {} }
         transfers.shutdown()
+        // The sessions live in this activity's engine; nothing remains to keep.
+        if (isFinishing) {
+            ConnectionKeepAliveService.onDisconnectAll = null
+            ConnectionKeepAliveService.update(this, 0)
+        }
         super.onDestroy()
     }
 }

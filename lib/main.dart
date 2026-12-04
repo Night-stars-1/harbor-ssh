@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'data/ai_conversation_store.dart';
+import 'data/connection_keep_alive.dart';
 import 'data/app_update.dart';
 import 'ui/ai_window_app.dart';
 import 'ui/ai_window_bridge.dart';
@@ -46,6 +47,7 @@ Future<void> main(List<String> arguments) async {
       secrets: repository.secrets,
       directory: getApplicationSupportDirectory,
     ),
+    keepAlive: platformConnectionKeepAlive(),
   );
   final aiWindow = usesWindowsTitleBar
       ? (AiWindowHost(appearance: () => model.appearance.value)..attach())

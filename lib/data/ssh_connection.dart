@@ -31,20 +31,40 @@ enum _AiReachability { public, private, unknown }
 
 class SshConnection extends ChangeNotifier {
   static final Set<SshConnection> _activeConnections = {};
+
+  /// The mobile app is hidden or paused; visible-only work such as remote
+  /// status sampling stops.
   static bool _mobileBackgrounded = false;
+
+  /// Keepalives are suspended because nothing keeps the process running and
+  /// the system may freeze it at any time.
+  static bool _transportsPaused = false;
   static int _mobileEpoch = 0;
   static Future<void>? _foregroundTransition;
 
-  /// Pauses automatic SSH work on mobile and probes existing transports on
-  /// return. Authentication in progress is handled when that hop finishes.
-  static Future<void> setMobileBackgrounded(bool backgrounded) {
-    if (_mobileBackgrounded == backgrounded) {
+  /// Tracks mobile visibility. Without [keepTransports] (no system keep-alive
+  /// holds the process) automatic SSH work pauses and existing transports are
+  /// probed on return; with it, connections keep running in the background.
+  /// Authentication in progress is handled when that hop finishes.
+  static Future<void> setMobileBackgrounded(
+    bool backgrounded, {
+    bool keepTransports = false,
+  }) {
+    final pause = backgrounded && !keepTransports;
+    final connections = _activeConnections.toList();
+    final visibilityChanged = _mobileBackgrounded != backgrounded;
+    _mobileBackgrounded = backgrounded;
+    if (pause == _transportsPaused) {
+      if (visibilityChanged) {
+        for (final connection in connections) {
+          connection._notify();
+        }
+      }
       return _foregroundTransition ?? Future<void>.value();
     }
-    _mobileBackgrounded = backgrounded;
+    _transportsPaused = pause;
     final epoch = ++_mobileEpoch;
-    final connections = _activeConnections.toList();
-    if (backgrounded) {
+    if (pause) {
       _foregroundTransition = null;
       for (final connection in connections) {
         connection._pauseForMobile();
@@ -63,7 +83,8 @@ class SshConnection extends ChangeNotifier {
     return transition;
   }
 
-  /// False while mobile background work is suspended or a hop awaits a probe.
+  /// False while a hop awaits a foreground probe, or while the mobile app is
+  /// not visible: periodic visible-only work such as status sampling stops.
   bool get backgroundWorkAllowed =>
       !_mobileBackgrounded && _unverifiedClients.isEmpty;
 
@@ -95,7 +116,7 @@ class SshConnection extends ChangeNotifier {
     final probe = () async {
       try {
         await client.ping().timeout(const Duration(seconds: 5));
-        if (!_current(generation) || _mobileBackgrounded || epoch != _mobileEpoch) return;
+        if (!_current(generation) || _transportsPaused || epoch != _mobileEpoch) return;
         _unverifiedClients.remove(client);
         if (_unverifiedClients.isEmpty) {
           for (final hop in _routeClients) {
@@ -104,7 +125,7 @@ class SshConnection extends ChangeNotifier {
         }
         _notify();
       } catch (error) {
-        if (_current(generation) && !_mobileBackgrounded && epoch == _mobileEpoch) {
+        if (_current(generation) && !_transportsPaused && epoch == _mobileEpoch) {
           _fail(StateError('前台恢复时 SSH 连接检测失败：$error'));
         }
       }
@@ -360,7 +381,7 @@ class SshConnection extends ChangeNotifier {
         );
         _pendingSocket = null;
         _routeClients.add(client);
-        if (_mobileBackgrounded || _unverifiedClients.isNotEmpty) {
+        if (_transportsPaused || _unverifiedClients.isNotEmpty) {
           _unverifiedClients.add(client);
           client.setKeepAliveEnabled(false);
         }
@@ -389,7 +410,7 @@ class SshConnection extends ChangeNotifier {
         await client.authenticated;
         if (!_current(generation)) return;
         _authenticatedClients.add(client);
-        if (!_mobileBackgrounded && _unverifiedClients.contains(client)) {
+        if (!_transportsPaused && _unverifiedClients.contains(client)) {
           await _probeMobile(client, generation, _mobileEpoch);
           if (!_current(generation)) return;
         }

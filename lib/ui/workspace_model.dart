@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../data/ai_conversation_store.dart';
+import '../data/connection_keep_alive.dart';
 import '../data/host_repository.dart';
 import '../data/terminal_ai.dart';
 import '../data/local_files.dart';
@@ -26,14 +27,20 @@ class WorkspaceModel extends ChangeNotifier {
     this.repository, {
     this.localDocumentsDirectory,
     this.aiHistoryStore,
+    this.keepAlive = const NoConnectionKeepAlive(),
   }) {
     // Rule edits from the page, dialogs and AI approvals all go through the
     // repository; each one needs an upload like any other synced edit.
     repository.portForwardEdits.addListener(_scheduleSync);
+    keepAlive.onDisconnectAll = disconnectAll;
   }
   final HostRepository repository;
   final Future<Directory> Function()? localDocumentsDirectory;
   final AiConversationStore? aiHistoryStore;
+
+  /// Keeps the process running in the background while SSH sessions are
+  /// open (an Android foreground service).
+  final ConnectionKeepAlive keepAlive;
   AiSettings aiSettings = const AiSettings();
   static const _aiKey = 'harbor.ai.v1';
   Future<void> _aiWrite = Future.value();
@@ -379,6 +386,17 @@ class WorkspaceModel extends ChangeNotifier {
   bool _mobileLifecycleKnown = false;
   bool _mobileResumePending = false;
   int _mobileLifecycleEpoch = 0;
+
+  /// Session count last sent to [keepAlive] and whether it now keeps the
+  /// process running. While it does, background is no different from
+  /// foreground for SSH transports and cloud sync.
+  int _keepAliveCount = 0;
+  bool _keepAliveHeld = false;
+  Future<void> _keepAliveUpdate = Future.value();
+
+  /// Hidden on mobile without anything keeping the process alive: the system
+  /// may freeze it at any moment, so no new network work is started.
+  bool get _backgroundPaused => _mobileBackgrounded && !_keepAliveHeld;
   int _sequence = 0;
   Future<void> _bookmarkWrite = Future.value();
   Completer<void>? _idleCompleter;
@@ -533,23 +551,71 @@ class WorkspaceModel extends ChangeNotifier {
       return;
     }
     _mobileLifecycleKnown = true;
-    final epoch = ++_mobileLifecycleEpoch;
     _mobileBackgrounded = backgrounded;
     _mobileResumePending = !backgrounded;
+    // Edits still waiting for their debounced upload go out now: once the
+    // app is frozen they would only reach other devices after a resume.
+    final flush = _backgroundPaused && (_syncDelay?.isActive ?? false);
+    await _applyBackgroundPolicy();
+    if (flush && !_disposed && !saving && !loading && loadError == null) {
+      unawaited(syncNow().catchError((Object _) {}));
+    }
+  }
+
+  /// Applies the current visibility and keep-alive state to SSH transports
+  /// and automatic sync. A resume waits for the SSH probe before syncing.
+  Future<void> _applyBackgroundPolicy() async {
+    final epoch = ++_mobileLifecycleEpoch;
     _syncPoll?.cancel();
     _syncDelay?.cancel();
     _notify();
-    await SshConnection.setMobileBackgrounded(backgrounded);
-    if (_disposed || epoch != _mobileLifecycleEpoch || backgrounded) return;
+    await SshConnection.setMobileBackgrounded(
+      _mobileBackgrounded,
+      keepTransports: _keepAliveHeld,
+    );
+    if (_disposed || epoch != _mobileLifecycleEpoch) return;
     _mobileResumePending = false;
     _configureAutoSync();
     _notify();
   }
 
+  /// Starts, updates or stops [keepAlive] for the sessions currently
+  /// connecting or connected. Requests run in order, so the last one wins.
+  void _syncKeepAlive() {
+    if (_disposed) return;
+    var count = 0;
+    for (final session in _sessions) {
+      if (session.status == ConnectionStatus.connecting ||
+          session.status == ConnectionStatus.connected) {
+        count++;
+      }
+    }
+    if (count == _keepAliveCount) return;
+    _keepAliveCount = count;
+    _keepAliveUpdate = _keepAliveUpdate
+        .then((_) async {
+          final held = await keepAlive.update(count);
+          if (_disposed || held == _keepAliveHeld) return;
+          _keepAliveHeld = held;
+          if (_mobileLifecycleKnown && _mobileBackgrounded) {
+            await _applyBackgroundPolicy();
+          }
+        })
+        .catchError((Object _) {});
+  }
+
+  /// Disconnects every session but keeps their tabs, e.g. from the
+  /// keep-alive notification.
+  void disconnectAll() {
+    for (final session in [..._sessions]) {
+      session.close();
+    }
+  }
+
   void _configureAutoSync() {
     _syncPoll?.cancel();
     _syncDelay?.cancel();
-    if (_disposed || _mobileBackgrounded || _mobileResumePending ||
+    if (_disposed || _backgroundPaused || _mobileResumePending ||
         cloudSync.settings?.automatic != true) {
       return;
     }
@@ -561,13 +627,13 @@ class WorkspaceModel extends ChangeNotifier {
   }
 
   void _scheduleSync() {
-    if (_disposed || _mobileBackgrounded || _mobileResumePending ||
+    if (_disposed || _backgroundPaused || _mobileResumePending ||
         cloudSync.settings?.automatic != true) {
       return;
     }
     _syncDelay?.cancel();
     _syncDelay = Timer(const Duration(seconds: 2), () async {
-      if (_disposed || _mobileBackgrounded || _mobileResumePending ||
+      if (_disposed || _backgroundPaused || _mobileResumePending ||
           cloudSync.settings?.automatic != true) {
         return;
       }
@@ -936,6 +1002,7 @@ class WorkspaceModel extends ChangeNotifier {
 
   void _notify() {
     if (!_disposed) notifyListeners();
+    _syncKeepAlive();
     if (!_saving && !loading) {
       _idleCompleter?.complete();
       _idleCompleter = null;
@@ -982,6 +1049,8 @@ class WorkspaceModel extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     repository.portForwardEdits.removeListener(_scheduleSync);
+    keepAlive.onDisconnectAll = null;
+    if (_keepAliveCount > 0) unawaited(keepAlive.update(0));
     _idleCompleter?.complete();
     _idleCompleter = null;
     _syncDelay?.cancel();

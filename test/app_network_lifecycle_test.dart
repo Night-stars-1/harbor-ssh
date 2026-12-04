@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:harbor_ssh/data/connection_keep_alive.dart';
 import 'package:harbor_ssh/data/webdav_sync.dart';
+import 'package:harbor_ssh/domain/host.dart';
 import 'package:harbor_ssh/domain/sync_snapshot.dart';
 import 'package:harbor_ssh/ui/app.dart';
 import 'package:harbor_ssh/ui/workspace_model.dart';
@@ -8,13 +10,26 @@ import 'package:harbor_ssh/ui/workspace_model.dart';
 import 'support.dart';
 
 class _AutomaticWorkspace extends WorkspaceModel {
-  _AutomaticWorkspace() : super(memoryRepository());
+  _AutomaticWorkspace({super.keepAlive}) : super(memoryRepository());
   int syncCalls = 0;
 
   @override
   Future<void> syncNow({SyncConflictChoice? choice}) async {
     syncCalls++;
   }
+}
+
+/// Stands in for the Android foreground service: holds while sessions exist.
+class _FakeKeepAlive implements ConnectionKeepAlive {
+  final counts = <int>[];
+  @override
+  Future<bool> update(int connections) async {
+    counts.add(connections);
+    return connections > 0;
+  }
+
+  @override
+  set onDisconnectAll(VoidCallback? callback) {}
 }
 
 const _automatic = WebDavSettings(
@@ -128,4 +143,61 @@ void main() {
     _resume(tester);
     await tester.pumpWidget(const SizedBox.shrink());
   }, variant: TargetPlatformVariant({TargetPlatform.macOS}));
+
+  testWidgets('Android 切后台时立即补传尚未上传的修改，之后不再调度', (tester) async {
+    _resume(tester);
+    final model = _AutomaticWorkspace();
+    await tester.pumpWidget(HarborApp(model: model));
+    await tester.pumpAndSettle();
+    await model.configureSync(_automatic);
+    await tester.pump(const Duration(seconds: 2));
+    expect(model.syncCalls, 1);
+
+    // An edit schedules the debounced upload; leaving before it fires must
+    // not hold the edit back until the next resume.
+    await model.toggleFavorite(testHost);
+    _pause(tester);
+    await tester.pump();
+    expect(model.syncCalls, 2);
+    await tester.pump(const Duration(minutes: 5));
+    expect(model.syncCalls, 2);
+
+    _resume(tester);
+    await tester.pumpWidget(const SizedBox.shrink());
+  }, variant: TargetPlatformVariant({TargetPlatform.android}));
+
+  testWidgets('Android 有 SSH 连接时保活，后台继续自动同步，断开后恢复暂停', (tester) async {
+    _resume(tester);
+    final keepAlive = _FakeKeepAlive();
+    final model = _AutomaticWorkspace(keepAlive: keepAlive);
+    await tester.pumpWidget(HarborApp(model: model));
+    await tester.pumpAndSettle();
+    await model.configureSync(_automatic);
+    await tester.pump(const Duration(seconds: 2));
+    expect(model.syncCalls, 1);
+
+    model.connect(
+      testHost,
+      const Credentials(password: 'unused'),
+      (_, _) async => false,
+    );
+    await tester.pump();
+    final session = model.sessions.single;
+    expect(keepAlive.counts, [1]);
+
+    _pause(tester);
+    await tester.pump();
+    await tester.pump(const Duration(minutes: 2));
+    await tester.pump(const Duration(seconds: 2));
+    expect(model.syncCalls, 2, reason: '保活期间后台照常每两分钟同步');
+
+    model.closeSession(session);
+    await tester.pump();
+    expect(keepAlive.counts.last, 0);
+    await tester.pump(const Duration(minutes: 5));
+    expect(model.syncCalls, 2, reason: '没有连接后回到后台暂停策略');
+
+    _resume(tester);
+    await tester.pumpWidget(const SizedBox.shrink());
+  }, variant: TargetPlatformVariant({TargetPlatform.android}));
 }
